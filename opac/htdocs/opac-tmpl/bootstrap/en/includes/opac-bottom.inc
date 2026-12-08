@@ -93,7 +93,7 @@
 [% END %]
 
 <!-- JavaScript includes -->
-[% Asset.js("lib/jquery/jquery-3.6.0.min.js") | $raw %]
+[% Asset.js("lib/jquery/jquery-3.8.0.min.js") | $raw %]
 [% Asset.js("lib/jquery/jquery-migrate-3.3.2.min.js") | $raw %]
 [% Asset.js("lib/bootstrap/js/bootstrap.bundle.min.js") | $raw %]
 [% Asset.js("lib/fontfaceobserver/fontfaceobserver.min.js") | $raw %]

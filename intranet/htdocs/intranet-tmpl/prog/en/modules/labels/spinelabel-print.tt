@@ -59,7 +59,7 @@
     </body>
 [% END %]
 
-[% Asset.js( "lib/jquery/jquery-3.6.0.min.js" ) | $raw %]
+[% Asset.js( "lib/jquery/jquery-3.8.0.min.js" ) | $raw %]
 [% Asset.js( "lib/jquery/jquery-migrate-3.3.2.min.js" ) | $raw %]
 [% IF ( autoprint ) %]
     [% INCLUDE 'slip-print.inc' #printThenClose %]
