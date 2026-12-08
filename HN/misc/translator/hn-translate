@@ -171,6 +171,16 @@ sub install_messages {
     system("cat $hn_js_pofile >> $temp_pofile");
 
     my $js_locale_data = 'var json_locale_data = {"Koha":' . `$self->{po2json} $temp_pofile` . '};';
+
+    # Drop the "Plural-Forms" header from the generated locale data.
+    # Koha's Gettext.js builds the plural function from that header with
+    # new Function(n, code) (Gettext.js lines 401-405), and Koha's own CSP
+    # (script-src 'self' 'nonce-...', without 'unsafe-eval') makes the browser
+    # block it: Koha.i18n is never set and every __() call then throws.
+    # Without the header Gettext uses its built-in default (lines 419-424),
+    # nplural 2 / plural (n != 1), which is the same rule the header carried.
+    $js_locale_data =~ s/"Plural-Forms"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*//;
+    $js_locale_data =~ s/,\s*"Plural-Forms"\s*:\s*"(?:[^"\\]|\\.)*"//;
     my $progdir = C4::Context->config('intrahtdocs') . '/prog';
     mkdir "$progdir/$self->{lang}/js";
     open my $fh, '>', "$progdir/$self->{lang}/js/locale_data.js";
