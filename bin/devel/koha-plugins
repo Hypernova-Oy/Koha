@@ -1,0 +1,960 @@
+#!/usr/bin/perl
+
+use Modern::Perl;
+
+use Getopt::Long qw( GetOptions :config no_ignore_case pass_through );
+use Pod::Usage;
+
+use Koha::Script;
+use Koha::Logger;
+
+Koha::Script->import();
+
+use YAML qw( Dump );
+use JSON qw( encode_json );
+use Test::More;
+use File::Path qw( remove_tree );
+
+# Inlined Plugin Manager class
+package Koha::Plugins::Manager;
+
+use Modern::Perl;
+
+use Archive::Extract;
+use Cwd;
+use File::Basename;
+use File::Find;
+use File::Path qw( remove_tree );
+use File::Temp qw( tempdir );
+use Mojo::UserAgent;
+
+use Koha::Logger;
+use Koha::Plugins;
+use Koha::Plugins::Handler;
+
+my $logger = Koha::Logger->get( { category => 'koha-plugin-manager' } );
+
+sub new {
+    my ($class, %params) = @_;
+
+    my $self = {
+        working_dir => $params{working_dir},
+        no_clean   => $params{no_clean} // 0,
+    };
+
+    bless $self, $class;
+
+    return $self;
+}
+
+sub list {
+    my ($self) = @_;
+
+    my @plugins = map {ref($_)} Koha::Plugins->new()->GetPlugins( { all => 1, verbose => 0 } );
+
+    return @plugins;
+}
+
+sub show {
+    my ($self, $pattern) = @_;
+
+    my @results;
+    my $regex = qr/$pattern/i;
+    my @plugins = Koha::Plugins->new()->GetPlugins( { all => 1, verbose => 0 } );
+
+    foreach my $plugin ( @plugins ) {
+        my $class = ref($plugin);
+        if ( $class =~ $regex ) {
+            push @results, $self->format_plugin_info($plugin);
+        }
+    }
+
+    return @results;
+}
+
+sub enable {
+    my ($self, $plugin_class) = @_;
+
+    return $self->enable_disable($plugin_class, 'enable');
+}
+
+sub disable {
+    my ($self, $plugin_class) = @_;
+
+    return $self->enable_disable($plugin_class, 'disable');
+}
+
+sub uninstall {
+    my ($self, $plugin_class) = @_;
+    my $result = { changed => 0, message => '', plugin => $plugin_class, action => 'uninstall', error => undef };
+
+    $logger->info("Attempting to uninstall plugin: $plugin_class");
+
+    eval {
+        my $plugin = $self->load_plugin_by_class($plugin_class);
+        if ( !$plugin ) {
+            $result->{message} = "Plugin not found: $plugin_class";
+            $result->{changed} = 0;
+        }
+        else {
+            Koha::Plugins::Handler->delete( { class => $plugin_class } );
+            $result->{changed} = 1;
+            $result->{message} = "Plugin uninstalled successfully";
+        }
+    };
+
+    if ($@) {
+        $result->{error} = "Error uninstalling plugin: $@";
+        $logger->error($result->{error});
+    }
+
+    return $result;
+}
+
+sub _install_from_source {
+    my ($self, $source, $require_installed, $action, $just_get_class) = @_;
+
+    my $result = { changed => 0, message => '', source => $source, action => $action, error => undef };
+
+    $logger->info("Attempting to $action from: $source");
+
+    my $working_dir = $self->get_working_dir();
+    my $pluginsdir = $self->pluginsdir();
+
+    # Handle different source types
+    my $kpz_file;
+    if ( $source eq '-' ) {
+        $kpz_file = $self->save_stdin_to_temp($working_dir);
+    } elsif ( $source =~ m|^https?://| ) {
+        $kpz_file = $self->download_url($source, $working_dir);
+    } else {
+        $kpz_file = $source;
+        $kpz_file =~ s|^~/|$ENV{HOME}/| if $kpz_file =~ m|^~/|;
+        unless ( -f $kpz_file ) {
+            die "Error: Local file not found: $kpz_file\n";
+        }
+    }
+
+    unless ( $kpz_file && $kpz_file =~ /\.kpz$/i ) {
+        die "Error: Source must be a .kpz file\n";
+    }
+
+    # Extract to working-dir/<filename>/ subdirectory for inspection
+    my $filename = basename($kpz_file, '.kpz');
+    my $inspect_dir = $working_dir . $filename . '/';
+
+    if ( -d $inspect_dir ) {
+        remove_tree($inspect_dir);
+    }
+
+    mkdir $inspect_dir or die "Error: Cannot create inspection directory $inspect_dir: $!\n";
+
+    my $ae = Archive::Extract->new( archive => $kpz_file, type => 'zip' );
+    unless ( $ae->extract( to => $inspect_dir ) ) {
+        die "Error: Failed to extract .kpz file for inspection: " . $ae->error . "\n";
+    }
+
+    # Get plugin info from extracted files
+    my $plugin_metadata = $self->get_plugin_info_from_dir($inspect_dir);
+    my $plugin_class = $plugin_metadata->{class};
+    my $new_version = $plugin_metadata->{version};
+
+    # If just getting class, return it now
+    if ($just_get_class) {
+        remove_tree($inspect_dir);
+        return $plugin_class;
+    }
+
+    $logger->info("Found plugin: $plugin_class version $new_version");
+
+    # Check if plugin is already installed
+    my $installed_version = $self->get_installed_plugin_version($plugin_class);
+
+    if ( $require_installed ) {
+        unless ( defined $installed_version ) {
+            die "Error: Plugin $plugin_class is not installed, cannot $action\n";
+        }
+        $logger->info("Plugin $plugin_class currently at version $installed_version, $action to $new_version");
+    } elsif ( defined $installed_version ) {
+        $logger->info("Plugin $plugin_class already installed at version $installed_version");
+    } else {
+        $logger->info("New plugin $plugin_class to be installed");
+    }
+
+    # Check version if already installed
+    if ( defined $installed_version ) {
+        my $version_cmp = $self->version_compare($new_version, $installed_version);
+
+        if ( $version_cmp == 0 ) {
+            $result->{changed} = 0;
+            $result->{message} = "Plugin $plugin_class already at version $new_version, no changes made";
+            remove_tree($inspect_dir);
+            return $result;
+        } elsif ( $version_cmp < 0 ) {
+            die "Error: Downgrading plugin $plugin_class from $installed_version to $new_version is not supported\n";
+        }
+    }
+
+    # Extract to pluginsdir
+    my $ae2 = Archive::Extract->new( archive => $kpz_file, type => 'zip' );
+    unless ( $ae2->extract( to => $pluginsdir ) ) {
+        die "Error: Failed to extract .kpz file to pluginsdir: " . $ae2->error . "\n";
+    }
+
+    # Clean up inspection directory
+    remove_tree($inspect_dir);
+
+    # Install the plugin
+    $self->_no_warnings_redefine(sub {Koha::Plugins->new->InstallPlugins( { verbose => 1 } )});
+
+    $result->{changed} = 1;
+    $result->{message} = "Plugin $plugin_class " .
+        (defined $installed_version ? "upgraded" : "installed") .
+        " successfully from $source";
+
+    # Clean up working directory unless no_clean
+    $self->cleanup_working_dir($working_dir) unless $self->{no_clean};
+
+    return $result;
+}
+
+sub install {
+    my ($self, $source) = @_;
+    return $self->_install_from_source($source, 0, 'install');
+}
+
+sub upgrade {
+    my ($self, $source) = @_;
+    return $self->_install_from_source($source, 1, 'upgrade');
+}
+
+sub reinstall {
+    my ($self, $source) = @_;
+    my $result = { changed => 0, message => '', source => $source, action => 'reinstall', error => undef };
+
+    $logger->info("Attempting to reinstall from: $source");
+
+    eval {
+        # Get plugin class from source without installing
+        my $plugin_class = $self->_install_from_source($source, 0, 'reinstall', 1);
+        unless ($plugin_class) {
+            die "Error: Could not determine plugin class from source\n";
+        }
+
+        # Uninstall first - if this fails, we don't proceed
+        my $uninstall_result = $self->uninstall($plugin_class);
+        if ( $uninstall_result->{error} ) {
+            die "Error during uninstall: " . $uninstall_result->{error} . "\n";
+        }
+
+        # Then install
+        my $install_result = $self->install($source);
+        if ( $install_result->{error} ) {
+            die "Error during install: " . $install_result->{error} . "\n";
+        }
+
+        $result->{changed} = 1;
+        $result->{message} = "Plugin $plugin_class reinstalled successfully from $source";
+    };
+
+    if ($@) {
+        $result->{error} = "Error reinstalling from $source: $@";
+        $logger->error($result->{error});
+    }
+
+    return $result;
+}
+
+sub enable_disable {
+    my ($self, $class, $action) = @_;
+
+    my $result = { changed => 0, message => '', plugin => $class, action => $action, error => undef };
+    $logger->info("Attempting to $action plugin: $class");
+
+    eval {
+        my $plugin = $self->load_plugin_by_class($class);
+        if ( !$plugin ) {
+            die "Plugin not found: $class";
+        }
+
+        my $was_enabled = $plugin->is_enabled;
+        if ( $action eq 'enable' ) {
+            $plugin->enable;
+            $result->{changed} = !$was_enabled;
+            $result->{message} = $was_enabled
+                ? "Plugin was already enabled"
+                : "Plugin enabled successfully";
+        } elsif ( $action eq 'disable' ) {
+            $plugin->disable;
+            $result->{changed} = $was_enabled;
+            $result->{message} = !$was_enabled
+                ? "Plugin was already disabled"
+                : "Plugin disabled successfully";
+        }
+    };
+
+    if ($@) {
+        $result->{error} = "Error $action plugin: $@";
+        $logger->error($result->{error});
+    }
+
+    return $result;
+}
+
+=head2 load_plugin_by_class
+
+@returns undef if plugin class file doesnt exist.
+
+=cut
+
+sub load_plugin_by_class {
+    my ($self, $class) = @_;
+
+    my $plugin_path = $self->_class_name_to_plugin_path($class);
+
+    return undef unless (-f $plugin_path);
+
+    $self->_require_plugin_class_from_plugin_path($plugin_path);
+
+    return $class->new( { enable_plugins => 1 } );
+}
+
+sub _class_name_to_plugin_path {
+    my ($self, $class_name, $base_dir) = @_;
+    $base_dir //= $self->pluginsdir();
+    if (length($base_dir) > 1 && not($base_dir =~ m|/$|)) {
+        $base_dir = $base_dir.'/';
+    }
+
+    return $base_dir.join('/',split(/::/,$class_name)).'.pm';
+}
+
+sub _plugin_path_to_class_name {
+    my ($self, $path) = @_;
+    $path =~ s/\.pm$//;
+    my @c = split('/', $path);
+    die "Expected plugin path '$path' component -5 '${c[-5]}' to be 'Koha'" unless $c[-5] eq 'Koha';
+    die "Expected plugin path '$path' component -4 '${c[-4]}' to be 'Plugin'" unless $c[-4] eq 'Plugin';
+    return $c[-5].'::'.$c[-4].'::'.$c[-3].'::'.$c[-2].'::'.$c[-1];
+}
+
+# The same plugin class can be required and redefined from 3 different angles.
+## Once from the Koha install dir, when detecting if a previous plugin has been installed and at what version.
+## When a plugin .kpz is unarchived to the working dir and the plugin class file is instantiated to check for class name and version info.
+## The unarchived .kpz -class files might be overloaded with a re-require from the Koha pluginsdir.
+# This causes a lot of Subroutine redefined warnings, and it is ok to suppress them here.
+# It is important to overload the previous class definitions and variables to detect the plugin metadata being processed.
+sub _require_plugin_class_from_plugin_path {
+    my ($self, $plugin_path) = @_;
+    my $rv;
+
+    # Module::Load fails to identify the Koha::Plugin -instance, if it has been required with a full pathname.
+    my $shortpath = join("/", @{[split('/', $plugin_path)]}[-5...-1]);
+
+    # Try to require the plugin file
+    eval {
+        $self->_no_warnings_redefine(sub {$rv = require $shortpath;});
+    };
+    if ($@) {
+        die("Could not load plugin file '$plugin_path': $@");
+    }
+
+    return $rv;
+}
+
+sub _no_warnings_redefine {
+    my ($self, $closure) = @_;
+    my $rv;
+    $self->{_old__WARN__handler} = $SIG{__WARN__};
+    $SIG{__WARN__} = sub {
+        CORE::warn(@_) if $_[0] !~ m/^Subroutine .+? redefined/;
+    };
+    eval {
+        $rv = $closure->();
+    };
+    $SIG{__WARN__} = $self->{_old__WARN__handler};
+    die $@ if ($@);
+    return $rv;
+}
+
+sub pluginsdir {
+    my ($self, $selector) = @_;
+    $selector = '0' unless $selector; #first index
+    my $pluginsdir = C4::Context->config("pluginsdir");
+    $pluginsdir = ref($pluginsdir) eq 'ARRAY' ? $pluginsdir->[$selector] : $pluginsdir;
+    return $pluginsdir;
+}
+
+sub format_plugin_info {
+    my ($self, $plugin) = @_;
+    my $class = ref($plugin);
+    my $metadata = $plugin->get_metadata;
+    my $info = {
+        name            => $metadata->{name},
+        class           => $class,
+        version         => $metadata->{version},
+        author          => $metadata->{author},
+        description     => $metadata->{description},
+        date_authored   => $metadata->{date_authored},
+        date_updated    => $metadata->{date_updated},
+        minimum_version => $metadata->{minimum_version},
+        maximum_version => $metadata->{maximum_version},
+        enabled         => $plugin->is_enabled ? 1 : 0,
+    };
+    $info->{rest_endpoints} = $self->get_rest_endpoints($plugin);
+    return $info;
+}
+
+sub get_rest_endpoints {
+    my ($self, $plugin) = @_;
+    my @endpoints;
+
+    if ( $plugin->can('api_routes') ) {
+        my $routes;
+        eval { $routes = $plugin->api_routes };
+        if ($routes && ref($routes) eq 'HASH') {
+            while ( my ($path, $methods) = each %$routes ) {
+                while ( my ($method) = each %$methods ) {
+                    push @endpoints, { path => $path, method => uc($method) };
+                }
+            }
+        }
+    }
+    if ( !@endpoints && $plugin->can('static_routes') ) {
+        my $routes;
+        eval { $routes = $plugin->static_routes };
+        if ($routes && ref($routes) eq 'HASH') {
+            while ( my ($path, $methods) = each %$routes ) {
+                while ( my ($method) = each %$methods ) {
+                    push @endpoints, { path => $path, method => uc($method) };
+                }
+            }
+        }
+    }
+    if ( @endpoints && $plugin->can('api_namespace') ) {
+        my $namespace = $plugin->api_namespace;
+        $namespace =~ s/^\///;
+        foreach my $ep ( @endpoints ) {
+            $ep->{full_path} = "/contrib/$namespace" . $ep->{path};
+        }
+    }
+    return \@endpoints;
+}
+
+sub get_plugin_info_from_dir {
+    my ($self, $dir) = @_;
+
+    my $shortest_pm;
+    find(
+        sub {
+            return unless ($File::Find::name =~ /\.pm$/);
+            if (not(defined($shortest_pm))) { $shortest_pm = $File::Find::name; }
+            elsif (length($File::Find::name) < length($shortest_pm)) { $shortest_pm = $File::Find::name; }
+        },
+        $dir
+    );
+
+    unless ( $shortest_pm ) {
+        die("No .pm files found in $dir");
+    }
+
+    my $class = $self->_plugin_path_to_class_name($shortest_pm);
+
+    # Add the directory to INC so we can require the module dependencies
+    my $abs_dir = $dir;
+    $abs_dir = Cwd::abs_path($abs_dir) if -d $abs_dir;
+    push @INC, $abs_dir;
+
+    $self->_require_plugin_class_from_plugin_path($shortest_pm);
+
+    # Access the metadata directly from the package variable
+    my $metadata = eval "\$${class}::metadata";
+    if ($@) {
+        die("Could not access metadata for class='$class' at path='$shortest_pm': $@");
+    }
+
+    if ( $metadata && ref($metadata) eq 'HASH' && $metadata->{version} ) {
+        $metadata->{class} = $class unless $metadata->{class};
+
+        unless ($metadata->{version}) {
+            die("Metadata for class='$class' at path='$shortest_pm' is missing 'version'.");
+        }
+        return $metadata;
+    }
+    else {
+        die("Malformed plugin metadata for class='$class' at path='$shortest_pm': ".Data::Dumper::Dumper($metadata));
+    }
+}
+
+sub get_installed_plugin_version {
+    my ($self, $plugin_class) = @_;
+
+    # Try to load the plugin and get version from database via plugin object
+    my $plugin = $self->load_plugin_by_class($plugin_class);
+    if ( $plugin ) {
+        # The plugin's get_metadata returns the database-stored metadata
+        my $metadata = $plugin->get_metadata;
+        return $metadata->{version} if $metadata && $metadata->{version};
+    }
+
+    return undef;
+}
+
+sub version_compare {
+    my ($self, $v1, $v2) = @_;
+
+    my @v1_parts = split /\./, $v1;
+    my @v2_parts = split /\./, $v2;
+
+    my $max_len = @v1_parts > @v2_parts ? @v1_parts : @v2_parts;
+
+    for my $i ( 0 .. $max_len - 1 ) {
+        my $n1 = $v1_parts[$i] || 0;
+        my $n2 = $v2_parts[$i] || 0;
+
+        # Remove leading zeros
+        $n1 =~ s/^0+//;
+        $n2 =~ s/^0+//;
+
+        $n1 = 0 unless $n1 =~ /\d/;
+        $n2 = 0 unless $n2 =~ /\d/;
+
+        if ( $n1 < $n2 ) { return -1; }
+        elsif ( $n1 > $n2 ) { return 1; }
+    }
+
+    return 0;
+}
+
+sub get_working_dir {
+    my ($self) = @_;
+
+    if ( $self->{working_dir} ) {
+        my $dir = $self->{working_dir};
+        # Ensure directory exists
+        unless ( -d $dir ) {
+            my $parent = $dir;
+            $parent =~ s|/[^/]+$||;
+            unless ( -d $parent ) {
+                die "Error: Parent directory $parent does not exist\n";
+            }
+            mkdir $dir or die "Error: Cannot create working directory $dir: $!\n";
+        }
+        return $dir;
+    }
+
+    my $tmp_path = C4::Context->config("tmp_path");
+    my $dir = $tmp_path . "/koha-plugins/";
+    unless ( -d $dir ) {
+        unless ( -d $tmp_path ) {
+            die "Error: Parent directory $tmp_path does not exist\n";
+        }
+        mkdir $dir or die "Error: Cannot create working directory $dir: $!\n";
+    }
+    return $dir;
+}
+
+sub download_url {
+    my ($self, $url, $working_dir) = @_;
+
+    my $ua = Mojo::UserAgent->new( max_redirects => 5 );
+    my $tx = $ua->get($url);
+
+    # Check response status code - only 200 is accepted
+    my $res = $tx->res();
+    unless ( $res && $res->code() == 200 ) {
+        my $status = $res ? $res->code() : 'unknown';
+        my $error = $tx->error || 'HTTP ' . $status;
+        die "Error: Failed to download from $url: $error\n";
+    }
+
+    my $filename = $url;
+    $filename =~ s|.*/||;
+    my $kpz_path = $working_dir . $filename;
+
+    $tx->res->content->asset->move_to($kpz_path);
+
+    unless ( -f $kpz_path && -s $kpz_path ) {
+        die "Error: Downloaded file not found or empty at $kpz_path\n";
+    }
+
+    return $kpz_path;
+}
+
+sub save_stdin_to_temp {
+    my ($self, $working_dir) = @_;
+
+    # Use a unique filename to avoid conflicts
+    my $kpz_path = $working_dir . "pipred_" . time() . "_" . $$ . ".kpz";
+
+    open( my $fh, '>', $kpz_path ) or die "Error: Cannot write to $kpz_path: $!\n";
+    binmode $fh;
+
+    my $buffer;
+    while ( read( STDIN, $buffer, 8192 ) ) {
+        print $fh $buffer;
+    }
+
+    close $fh;
+
+    unless ( -f $kpz_path && -s $kpz_path ) {
+        die "Error: No data received from STDIN\n";
+    }
+
+    return $kpz_path;
+}
+
+sub cleanup_working_dir {
+    my ($self, $working_dir) = @_;
+
+    return unless $working_dir && -d $working_dir;
+
+    # Remove files in the working directory
+    opendir( my $dh, $working_dir ) or do {
+        warn "Warning: Cannot read working directory $working_dir: $!\n";
+        return;
+    };
+
+    my $removed_any = 0;
+    while ( my $file = readdir($dh) ) {
+        next if $file eq '.' || $file eq '..';
+        my $path = $working_dir . $file;
+        if ( -f $path ) {
+            unlink $path or warn "Warning: Cannot remove $path: $!\n";
+            $removed_any = 1;
+        }
+    }
+
+    closedir($dh);
+
+    # If we created the default temp directory and it's empty now, remove it
+    if ( !$self->{working_dir} && $working_dir =~ m|/koha-plugins/$| ) {
+        rmdir $working_dir or warn "Warning: Cannot remove directory $working_dir: $!\n";
+    }
+}
+
+1;
+
+package main;
+
+my %params = (
+    verbose    => 0,
+    format     => 'text',
+    working_dir => undef,
+    no_clean   => 0,
+    test       => 0,
+);
+
+my @operation_sequence;
+
+Getopt::Long::Configure('no_ignore_case', 'pass_through');
+
+GetOptions(
+    'f|format=s'      => sub { $params{format} = $_[1] },
+    'v+'              => sub { $params{verbose}++ },
+    'verbose+'        => sub { $params{verbose}++ },
+    'h|help'          => sub { $params{help} = 1 },
+    'man'             => sub { $params{man} = 1 },
+    'working-dir=s'   => sub { $params{working_dir} = $_[1] },
+    'no-clean'        => sub { $params{no_clean} = 1 },
+    't|test'          => sub { $params{test} = 1 },
+    'l|list'          => sub { push @operation_sequence, { op => 'list' } },
+    's|show=s'        => sub { push @operation_sequence, { op => 'show', value => $_[1] } },
+    'e|enable=s@'     => sub { push @operation_sequence, { op => 'enable', value => $_[1] } },
+    'd|disable=s@'    => sub { push @operation_sequence, { op => 'disable', value => $_[1] } },
+    'u|uninstall=s@'  => sub { push @operation_sequence, { op => 'uninstall', value => $_[1] } },
+    'i|install=s@'    => sub { push @operation_sequence, { op => 'install', value => $_[1] } },
+    'U|upgrade=s@'    => sub { push @operation_sequence, { op => 'upgrade', value => $_[1] } },
+    'r|reinstall=s@'  => sub { push @operation_sequence, { op => 'reinstall', value => $_[1] } },
+) or pod2usage(2);
+
+pod2usage(1) if $params{help};
+pod2usage(-exitval => 0, -verbose => 2) if $params{man};
+
+# Run test suite if --test flag is set
+if ( $params{test} ) {
+    run_test_suite();
+    exit 0;
+}
+
+if ( @operation_sequence == 0 ) {
+    pod2usage(2);
+}
+
+# Warn about unsupported CLI arguments
+if ( @ARGV ) {
+    warn "Warning: Unknown arguments: " . join(" ", @ARGV) . "\n";
+}
+
+$logger = Koha::Logger->get( { category => 'koha-plugins' } );
+
+unless ( C4::Context->config("enable_plugins") ) {
+    die "Error: The plugin system must be enabled (enable_plugins) for this script to work.\n";
+}
+
+# Initialize PluginManager
+my $manager = Koha::Plugins::Manager->new(
+    working_dir => $params{working_dir},
+    no_clean   => $params{no_clean},
+);
+
+my %dispatch = (
+    list      => sub { { data => [$manager->list(@_)], changed => 0 } },
+    show      => sub { { data => [$manager->show(@_)], changed => 0 } },
+    enable    => sub { $manager->enable(@_) },
+    disable   => sub { $manager->disable(@_) },
+    uninstall => sub { $manager->uninstall(@_) },
+    install   => sub { $manager->install(@_) },
+    upgrade   => sub { $manager->upgrade(@_) },
+    reinstall => sub { $manager->reinstall(@_) },
+);
+
+my @results;
+my $exit_code = 0;
+
+foreach my $op ( @operation_sequence ) {
+    my $handler = $dispatch{$op->{op}};
+    if ( $handler ) {
+        my $result = $handler->($op->{value});
+        push(@results, $result);
+        $exit_code = 1 if $result->{error};
+    } else {
+        my $error_msg = "Warning: Unknown operation '$op->{op}' - no handler defined";
+        warn "$error_msg\n";
+        push @results, { error => $error_msg };
+        $exit_code = 1;
+    }
+}
+
+output_results(\@results);
+exit $exit_code;
+
+=head1 NAME
+
+koha-plugins - CLI tool for managing Koha plugins
+
+=head1 SYNOPSIS
+
+  koha-plugins [OPTIONS] OPERATION [OPERATION...]
+
+  koha-plugins --test
+
+=over 4
+
+=item B<-l, --list>
+
+List all installed plugin class names.
+
+=item B<-s, --show>=<pattern>
+
+Show details for plugins matching pattern.
+
+=item B<-e, --enable>=<class> (repeatable)
+
+Enable one or more plugins by class name.
+
+=item B<-d, --disable>=<class> (repeatable)
+
+Disable one or more plugins by class name.
+
+=item B<-u, --uninstall>=<class> (repeatable)
+
+Uninstall plugins.
+
+=item B<-i, --install>=<path|url> (repeatable)
+
+Install plugins from .kpz file.
+
+=item B<-U, --upgrade>=<path|url> (repeatable)
+
+Upgrade plugins.
+
+=item B<-r, --reinstall>=<path|url> (repeatable)
+
+Reinstall plugins.
+
+=item B<-f, --format>=<text|yaml|json>
+
+Output format. Default: text.
+
+=item B<--working-dir>=<path>
+
+Directory for temporary files. Default: C4::Context->config("tmp_path") + "/koha-plugins/"
+
+=item B<--no-clean>
+
+Do not clean up the working directory after installation.
+
+=item B<-t, --test>
+
+Run the built-in test suite.
+
+=item B<-v, --verbose>
+
+Increase verbosity.
+
+=item B<-h, --help>
+
+Show help.
+
+=item B<--man>
+
+Show manual.
+
+=back
+
+=head1 DESCRIPTION
+
+CLI tool for managing Koha plugins. Uses Perl class names for identification.
+
+=cut
+
+# All plugin operations are now delegated to Koha::Plugins::Manager
+
+sub run_test_suite {
+    # Feature: Installing from URL with idempotency
+    # Test the first feature as specified in AGENT.md lines 321-331
+
+    my $TEST_PLUGIN_URL = 'https://github.com/bywatersolutions/dev-koha-plugin-kitchen-sink/releases/download/v2.7.1/koha-plugin-kitchen-sink-v2.7.1.kpz';
+    my $TEST_PLUGIN_CLASS = 'Koha::Plugin::Com::ByWaterSolutions::KitchenSink';
+    my $test_manager;
+    my $pluginsdir;
+
+    # Create a test manager with no_clean to preserve downloaded files for reuse
+    $test_manager = Koha::Plugins::Manager->new(
+        working_dir => $params{working_dir},
+        no_clean   => 1,
+    );
+
+    $pluginsdir = $test_manager->pluginsdir();
+
+    # Clean up any existing test plugin before we start
+    my $cleanup_plugin_dir = sub {
+        if ( -d $pluginsdir ) {
+            my $plugin_dir = $pluginsdir . '/Koha/Plugin/Com/ByWaterSolutions';
+            if ( -d $plugin_dir ) {
+                eval { remove_tree($plugin_dir) };
+            }
+        }
+    };
+    $cleanup_plugin_dir->();
+
+    # Ensure plugin is uninstalled before we start
+    eval { $test_manager->uninstall($TEST_PLUGIN_CLASS); };
+
+    # Feature: Installing from URL with idempotency
+    # This follows the BDD pattern with nested subtests as specified in AGENT.md
+    subtest 'Feature: Installing from URL with idempotency' => sub {
+        # Given a Koha plugin URL and a test plugin class name
+        # And the Koha test plugin is uninstalled
+        my $given_uninstalled = $test_manager->uninstall($TEST_PLUGIN_CLASS);
+        ok( !$given_uninstalled->{error}, 'Given: Plugin is uninstalled or was not installed' );
+
+        # When the Koha test plugin is installed from the URL
+        my $install_result = $test_manager->install($TEST_PLUGIN_URL);
+
+        # Then the Koha test plugin has been installed
+        subtest 'Then the Koha test plugin has been installed' => sub {
+            # 4.1. Because the main package is present at the C4::Context->config('pluginsdir')
+            my $full_path = $test_manager->_class_name_to_plugin_path($TEST_PLUGIN_CLASS, $pluginsdir);
+            ok( -f $full_path, '4.1. Main package file exists in pluginsdir' );
+
+            # 4.2. Because the Koha DB has the correct version information
+            my $plugin = $test_manager->load_plugin_by_class($TEST_PLUGIN_CLASS);
+            isa_ok( $plugin, $TEST_PLUGIN_CLASS, '4.2. Plugin can be loaded' );
+            my $metadata = $plugin->get_metadata;
+            ok( defined $metadata->{version}, '4.2. Plugin has version in metadata' );
+
+            # 4.3. And the install operation report states that a change happened
+            is( $install_result->{changed}, 1, '4.3. Install operation changed flag is true' );
+            is( $install_result->{action}, 'install', '4.3. Action is install' );
+            like( $install_result->{message}, qr/installed successfully/, '4.3. Message confirms installation' );
+        };
+
+        # When the Koha test plugin is installed from the URL (again)
+        my $reinstall_result = $test_manager->install($TEST_PLUGIN_URL);
+
+        # Then the Koha test plugin is not installed again, and the install operation report states that nothing has changed
+        is( $reinstall_result->{changed}, 0, '6. Re-install operation reports no change (idempotency)' );
+        like( $reinstall_result->{message}, qr/already at version/, '6. Message confirms already installed' );
+
+        # Finally, the Koha test plugin is uninstalled
+        my $final_uninstall = $test_manager->uninstall($TEST_PLUGIN_CLASS);
+        is( $final_uninstall->{changed}, 1, '7. Uninstall operation reports change happened' );
+        like( $final_uninstall->{message}, qr/uninstalled successfully/, '7. Message confirms uninstallation' );
+
+        # Clean up after test
+        $cleanup_plugin_dir->();
+    };
+
+    done_testing();
+}
+
+
+sub output_results {
+    my ($results) = @_;
+    my $format = $params{format} // 'text';
+    if ( $format eq 'yaml' ) {
+        foreach my $result ( @$results ) {
+            print Dump($result);
+            print "---\n" unless $result eq $results->[-1];
+        }
+    } elsif ( $format eq 'json' ) {
+        foreach my $result ( @$results ) {
+            print encode_json($result) . "\n";
+        }
+    } else {
+        foreach my $result ( @$results ) {
+            output_result_text($result);
+        }
+    }
+}
+
+sub output_result_text {
+    my ($result) = @_;
+    if ( $result->{error} ) {
+        warn "Error: $result->{error}\n";
+        return;
+    }
+    if ( $result->{message} ) {
+        print "$result->{message}\n";
+        if ( defined $result->{changed} ) {
+            print "(" . ($result->{changed} ? 'State changed' : 'No changes') . ")\n";
+        }
+    } elsif ( exists $result->{data} && ref($result->{data}) eq 'ARRAY' ) {
+        foreach my $item ( @{ $result->{data} } ) {
+            if ( ref($item) eq 'HASH' ) {
+                print "Plugin: $item->{name}\n";
+                print "  Class: $item->{class}\n";
+                print "  Version: $item->{version}\n" if $item->{version};
+                print "  Author: $item->{author}\n" if $item->{author};
+                print "  Description: $item->{description}\n" if $item->{description};
+                print "  Enabled: " . ($item->{enabled} ? 'Yes' : 'No') . "\n";
+                print "  Date authored: $item->{date_authored}\n" if $item->{date_authored};
+                print "  Date updated: $item->{date_updated}\n" if $item->{date_updated};
+                if ( $item->{rest_endpoints} && @{ $item->{rest_endpoints} } ) {
+                    print "  REST endpoints:\n";
+                    foreach my $ep ( @{ $item->{rest_endpoints} } ) {
+                        my $path = $ep->{full_path} // $ep->{path};
+                        print "    $ep->{method} $path\n";
+                    }
+                }
+                print "\n";
+            } else {
+                print "$item\n";
+            }
+        }
+    }
+    if ( $result->{results} ) {
+        foreach my $sub_result ( @{ $result->{results} } ) {
+            if ( $sub_result->{error} ) {
+                warn "Error: $sub_result->{error}\n";
+            } elsif ( $sub_result->{message} ) {
+                print "$sub_result->{message}\n";
+                print "  (" . ($sub_result->{changed} ? 'Changed' : 'No change') . ")\n";
+            }
+        }
+    }
+}
+
+1;
